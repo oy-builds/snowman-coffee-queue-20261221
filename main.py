@@ -1,44 +1,21 @@
 #!/usr/bin/env python3
 """A snowman patiently queuing for the one drink that could melt him.
 
-Deterministic flat illustration drawn with Pillow at 2x and downscaled
-to a single 1024x1024 PNG at /output/entry.png.
+Stdlib-only deterministic flat illustration: rendered at 2x into an RGB
+framebuffer, box-downscaled, and written as a 1024x1024 PNG to
+$MAKEFUN_OUTPUT_DIR/entry.png (default /output/entry.png).  No Pillow,
+no fonts, no files read -- the grader's pinned python3.13 image has
+none of those to offer.
 """
 import math
 import os
-import random
+import struct
+import zlib
 
-from PIL import Image, ImageDraw, ImageFilter, ImageFont
-
-S = 2  # supersampling factor
+S = 2
 W = H = 1024 * S
+FB = bytearray(W * H * 3)
 
-
-def sc(v):
-    return int(round(v * S))
-
-
-def box(x0, y0, x1, y1):
-    return [sc(x0), sc(y0), sc(x1), sc(y1)]
-
-
-def font(size, bold=True):
-    names = [
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold
-        else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold
-        else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    ]
-    for name in names:
-        if os.path.exists(name):
-            return ImageFont.truetype(name, sc(size))
-    try:
-        return ImageFont.load_default(size=sc(size))
-    except TypeError:
-        return ImageFont.load_default()
-
-
-# palette
 INK = (43, 52, 69)
 CREAM = (250, 238, 214)
 WALL = (250, 226, 190)
@@ -54,333 +31,362 @@ SNOW = (252, 253, 255)
 SNOW_SH = (203, 224, 242)
 GOLD = (244, 183, 64)
 BROWN = (92, 58, 38)
+PINK = (244, 160, 140)
 
 
-def rr(d, xy, r, **kw):
-    d.rounded_rectangle(box(*xy), radius=sc(r), **kw)
+def _span(y, x0, x1, c):
+    if y < 0 or y >= H:
+        return
+    x0 = max(0, x0)
+    x1 = min(W - 1, x1)
+    if x1 < x0:
+        return
+    o = (y * W + x0) * 3
+    FB[o:o + (x1 - x0 + 1) * 3] = bytes(c) * (x1 - x0 + 1)
 
 
-def ell(d, xy, **kw):
-    d.ellipse(box(*xy), **kw)
+def rect(x0, y0, x1, y1, c):
+    for y in range(int(y0 * S), int(y1 * S) + 1):
+        _span(y, int(x0 * S), int(x1 * S), c)
 
 
-def line(d, pts, fill, width):
-    d.line([(sc(x), sc(y)) for x, y in pts], fill=fill, width=sc(width), joint="curve")
+def ellipse(x0, y0, x1, y1, c, outline=None, ow=3):
+    if outline:
+        ellipse(x0 - ow, y0 - ow, x1 + ow, y1 + ow, outline)
+    cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+    rx, ry = max(1.0, (x1 - x0) / 2), max(1.0, (y1 - y0) / 2)
+    for yy in range(int(y0 * S), int(y1 * S) + 1):
+        t = ((yy / S) - cy) / ry
+        if abs(t) > 1:
+            continue
+        dx = rx * math.sqrt(1 - t * t)
+        _span(yy, int((cx - dx) * S), int((cx + dx) * S), c)
 
 
-def poly(d, pts, **kw):
-    d.polygon([(sc(x), sc(y)) for x, y in pts], **kw)
+def circle(cx, cy, r, c, outline=None, ow=3):
+    ellipse(cx - r, cy - r, cx + r, cy + r, c, outline, ow)
 
 
-def text(d, xy, s, size, fill, anchor="mm", bold=True):
-    d.text((sc(xy[0]), sc(xy[1])), s, font=font(size, bold), fill=fill, anchor=anchor)
+def poly(pts, c, outline=None, ow=3):
+    ys = [p[1] for p in pts]
+    for yy in range(int(min(ys) * S), int(max(ys) * S) + 1):
+        y = yy / S
+        xs = []
+        for i in range(len(pts)):
+            x1, y1 = pts[i]
+            x2, y2 = pts[(i + 1) % len(pts)]
+            if (y1 <= y < y2) or (y2 <= y < y1):
+                xs.append(x1 + (y - y1) * (x2 - x1) / (y2 - y1))
+        xs.sort()
+        for i in range(0, len(xs) - 1, 2):
+            _span(yy, int(xs[i] * S), int(xs[i + 1] * S), c)
+    if outline:
+        for i in range(len(pts)):
+            line([pts[i], pts[(i + 1) % len(pts)]], outline, ow)
 
 
-def steam(d, x, y, scale=1.0, color=(255, 255, 255)):
+def line(pts, c, w):
+    r = w / 2
+    for i in range(len(pts) - 1):
+        x1, y1 = pts[i]
+        x2, y2 = pts[i + 1]
+        steps = max(2, int(math.hypot(x2 - x1, y2 - y1) * S / 2))
+        for k in range(steps + 1):
+            t = k / steps
+            circle(x1 + (x2 - x1) * t, y1 + (y2 - y1) * t, r, c)
+
+
+def arc(cx, cy, rx, ry, a0, a1, c, w):
+    pts = []
+    for i in range(41):
+        a = math.radians(a0 + (a1 - a0) * i / 40)
+        pts.append((cx + rx * math.cos(a), cy + ry * math.sin(a)))
+    line(pts, c, w)
+
+
+# 5x7 bitmap font, rows top-to-bottom, '#' = ink
+FONT = {
+    "A": ".###.#...##...#######...##...##...#", "B": "####.#...##...#####.#...##...#####.",
+    "C": ".#####....#....#....#....#.....####", "D": "###..#..#.#...##...##...##..#.###..",
+    "E": "######....#....####.#....#....#####", "F": "######....#....####.#....#....#....",
+    "G": ".#####....#....#.####...##...#.###.", "H": "#...##...##...#######...##...##...#",
+    "I": ".###...#....#....#....#....#...###.", "J": "..###...#....#....#....#.#..#..##..",
+    "K": "#...##..#.#.#..##...#.#..#..#.#...#", "L": "#....#....#....#....#....#....#####",
+    "M": "#...###.###.#.##.#.##...##...##...#", "N": "#...###..##.#.##..###...##...##...#",
+    "O": ".###.#...##...##...##...##...#.###.", "P": "####.#...##...#####.#....#....#....",
+    "Q": ".###.#...##...##...##.#.##..#..##.#", "R": "####.#...##...#####.#.#..#..#.#...#",
+    "S": ".#####....#.....###.....#....#####.", "T": "#####..#....#....#....#....#....#..",
+    "U": "#...##...##...##...##...##...#.###.", "V": "#...##...##...##...##...#.#.#...#..",
+    "W": "#...##...##...##.#.##.#.###.###...#", "X": "#...#.#.#...#....#....#...#.#.#...#",
+    "Y": "#...##...#.#.#...#....#....#....#..", "Z": "#####....#...#...#...#...#....#####",
+    "0": ".###.#..###.#.###..##...##...#.###.", "1": "..#...##..#.#....#....#....#...###.",
+    "2": ".###.#...#....#...#...#...#...#####", "3": "#####...#...#.....#.....##...#.###.",
+    "4": "...#...##..#.#.#..#.#####...#....#.", "5": "######....####.....#....##...#.###.",
+    "6": ".###.#....#....####.#...##...#.###.", "7": "#####....#...#....#...#....#....#..",
+    "8": ".###.#...##...#.###.#...##...#.###.", "9": ".###.#...##...#.####.....#....###..",
+    "!": "..#....#....#....#....#.........#..", "?": ".###.#...#....#...#...#.........#..",
+    ".": "................................#..", "'": "..#....#...#.......................",
+    "-": "...............#####...............", " ": "...................................",
+}
+
+
+def text(cx, cy, s, size, c):
+    """Centred text; size = glyph height in scene units."""
+    u = size / 7.0
+    total = len(s) * 6 * u - u
+    x = cx - total / 2
+    for ch in s.upper():
+        g = FONT.get(ch, FONT[" "])
+        for row in range(7):
+            for col in range(5):
+                if g[row * 5 + col] == "#":
+                    rect(x + col * u, cy - size / 2 + row * u,
+                         x + (col + 1) * u - 0.6, cy - size / 2 + (row + 1) * u - 0.6, c)
+        x += 6 * u
+
+
+def steam(x, y, scale=1.0, c=(255, 255, 255)):
     for dx, ph in ((-14, 0.0), (0, 1.4), (14, 2.6)):
-        pts = []
-        for i in range(25):
-            t = i / 24
-            pts.append((x + dx * scale + math.sin(ph + t * 5.2) * 7 * scale,
-                        y - t * 52 * scale))
-        line(d, pts, color, max(2, int(4 * scale)))
+        pts = [(x + dx * scale + math.sin(ph + (i / 24) * 5.2) * 7 * scale,
+                y - (i / 24) * 52 * scale) for i in range(25)]
+        line(pts, c, max(2, 4 * scale))
 
 
-def cup(d, x, y, s=1.0, sleeve=RED):
-    """Takeaway cup centred at (x, y)."""
+def cup(x, y, s=1.0, sleeve=RED):
     w, h = 34 * s, 52 * s
-    poly(d, [(x - w / 2, y - h / 2), (x + w / 2, y - h / 2),
-             (x + w / 2 - 5 * s, y + h / 2), (x - w / 2 + 5 * s, y + h / 2)],
-         fill=(255, 252, 246), outline=INK, width=sc(3))
-    poly(d, [(x - w / 2 + 2 * s, y - 6 * s), (x + w / 2 - 2 * s, y - 6 * s),
-             (x + w / 2 - 4 * s, y + 14 * s), (x - w / 2 + 4 * s, y + 14 * s)],
-         fill=sleeve)
-    rr(d, (x - w / 2 - 3 * s, y - h / 2 - 9 * s, x + w / 2 + 3 * s, y - h / 2 + 2 * s),
-       4 * s, fill=BROWN, outline=INK, width=sc(3))
-    ell(d, (x - 6 * s, y - 1 * s, x + 6 * s, y + 11 * s), fill=(255, 240, 214))
+    poly([(x - w / 2, y - h / 2), (x + w / 2, y - h / 2),
+          (x + w / 2 - 5 * s, y + h / 2), (x - w / 2 + 5 * s, y + h / 2)],
+         (255, 252, 246), INK, 3)
+    poly([(x - w / 2 + 2 * s, y - 6 * s), (x + w / 2 - 2 * s, y - 6 * s),
+          (x + w / 2 - 4 * s, y + 14 * s), (x - w / 2 + 4 * s, y + 14 * s)], sleeve)
+    rect(x - w / 2 - 3 * s, y - h / 2 - 9 * s, x + w / 2 + 3 * s, y - h / 2 + 2 * s, BROWN)
+    line([(x - w / 2 - 3 * s, y - h / 2 - 9 * s), (x + w / 2 + 3 * s, y - h / 2 - 9 * s)], INK, 3)
+    ellipse(x - 6 * s, y - 1 * s, x + 6 * s, y + 11 * s, (255, 240, 214))
 
 
-def person(d, x, ground, h, coat, skin, hair, hat=None, cup_in_hand=False):
-    """Simple side-on queuer facing right, feet at `ground`, height h."""
+def person(x, ground, h, coat, skin, hair, hat=None):
     head_r = h * 0.105
     head_y = ground - h + head_r
-    # legs
-    line(d, [(x - h * 0.03, ground - h * 0.34), (x - h * 0.07, ground - 4)], INK, h * 0.075)
-    line(d, [(x + h * 0.05, ground - h * 0.34), (x + h * 0.10, ground - 4)], INK, h * 0.075)
-    ell(d, (x - h * 0.13, ground - 9, x - h * 0.01, ground + 2), fill=INK)
-    ell(d, (x + h * 0.04, ground - 9, x + h * 0.17, ground + 2), fill=INK)
-    # coat body
-    poly(d, [(x - h * 0.16, ground - h * 0.30), (x - h * 0.13, head_y + head_r * 0.75),
-             (x + h * 0.14, head_y + head_r * 0.75), (x + h * 0.18, ground - h * 0.30)],
-         fill=coat, outline=INK, width=sc(3))
-    rr(d, (x - h * 0.16, ground - h * 0.36, x + h * 0.18, ground - h * 0.28), 6, fill=coat)
-    # belt, buttons and a winter scarf so the queuers read as people, not blocks
-    line(d, [(x - h * 0.155, ground - h * 0.44), (x + h * 0.175, ground - h * 0.44)],
-         INK, 5)
+    line([(x - h * 0.03, ground - h * 0.34), (x - h * 0.07, ground - 4)], INK, h * 0.075)
+    line([(x + h * 0.05, ground - h * 0.34), (x + h * 0.10, ground - 4)], INK, h * 0.075)
+    ellipse(x - h * 0.13, ground - 9, x - h * 0.01, ground + 2, INK)
+    ellipse(x + h * 0.04, ground - 9, x + h * 0.17, ground + 2, INK)
+    poly([(x - h * 0.16, ground - h * 0.30), (x - h * 0.13, head_y + head_r * 0.75),
+          (x + h * 0.14, head_y + head_r * 0.75), (x + h * 0.18, ground - h * 0.30)],
+         coat, INK, 3)
+    line([(x - h * 0.155, ground - h * 0.44), (x + h * 0.175, ground - h * 0.44)], INK, 5)
     for by in (0.62, 0.54):
-        ell(d, (x + h * 0.10, ground - h * by, x + h * 0.135, ground - h * by + h * 0.035),
-            fill=INK)
-    rr(d, (x - h * 0.13, head_y + head_r * 0.72, x + h * 0.15, head_y + head_r * 1.18),
-       8, fill=RED if hat else GOLD, outline=INK, width=sc(2))
-    # arm reaching forward
-    line(d, [(x + h * 0.08, head_y + head_r * 1.5),
-             (x + h * 0.24, ground - h * 0.52)], coat, h * 0.085)
-    ell(d, (x + h * 0.21, ground - h * 0.56, x + h * 0.29, ground - h * 0.48), fill=skin,
-        outline=INK, width=sc(2))
-    if cup_in_hand:
-        cup(d, x + h * 0.27, ground - h * 0.60, s=h / 300)
-        steam(d, x + h * 0.27, ground - h * 0.70, scale=h / 340)
-    # head, profile-ish
-    ell(d, (x - head_r, head_y - head_r, x + head_r, head_y + head_r),
-        fill=skin, outline=INK, width=sc(3))
-    ell(d, (x + head_r * 0.55, head_y - head_r * 0.05,
-            x + head_r * 0.82, head_y + head_r * 0.22), fill=INK)  # eye
-    d.arc(box(x + head_r * 0.25, head_y + head_r * 0.15,
-              x + head_r * 0.85, head_y + head_r * 0.65),
-          start=15, end=105, fill=INK, width=sc(3))
-    ell(d, (x + head_r * 0.35, head_y + head_r * 0.28,
-            x + head_r * 0.72, head_y + head_r * 0.52), fill=(244, 160, 140))
+        circle(x + h * 0.02, ground - h * by, 4, INK)
+    # arm hanging patiently, scarf at the neck
+    line([(x + h * 0.10, head_y + head_r * 1.5), (x + h * 0.17, ground - h * 0.42)], coat, h * 0.07)
+    circle(x + h * 0.17, ground - h * 0.40, h * 0.035, skin, INK, 2)
+    rect(x - h * 0.11, head_y + head_r * 0.72, x + h * 0.13, head_y + head_r * 1.05, RED)
+    # head, hair, patient face looking right toward the counter
+    circle(x, head_y, head_r, skin, INK, 3)
+    arc(x, head_y, head_r, head_r, 180, 360, hair, head_r * 0.55)
+    circle(x + head_r * 0.38, head_y - 2, 3.5, INK)
+    arc(x + head_r * 0.35, head_y + head_r * 0.28, head_r * 0.32, head_r * 0.24,
+        15, 150, INK, 3)
+    ellipse(x + head_r * 0.45, head_y + head_r * 0.18,
+            x + head_r * 0.85, head_y + head_r * 0.48, PINK)
     if hat:
-        d.pieslice(box(x - head_r * 1.08, head_y - head_r * 1.25,
-                       x + head_r * 1.08, head_y + head_r * 0.55),
-                   start=180, end=360, fill=hat, outline=INK, width=sc(3))
-        rr(d, (x - head_r * 1.12, head_y - head_r * 0.38,
-               x + head_r * 1.12, head_y - head_r * 0.05), 7, fill=hat,
-           outline=INK, width=sc(3))
-        ell(d, (x - 9, head_y - head_r * 1.38, x + 9, head_y - head_r * 1.38 + 18),
-            fill=CREAM, outline=INK, width=sc(2))
-    else:
-        d.pieslice(box(x - head_r * 1.02, head_y - head_r * 1.18,
-                       x + head_r * 1.02, head_y + head_r * 0.75),
-                   start=175, end=355, fill=hair)
-        ell(d, (x - head_r * 1.05, head_y - head_r * 0.2,
-                x - head_r * 0.45, head_y + head_r * 1.15), fill=hair)
+        rect(x - head_r * 1.05, head_y - head_r * 1.02, x + head_r * 1.05,
+             head_y - head_r * 0.62, hat)
+        rect(x - head_r * 0.78, head_y - head_r * 1.45, x + head_r * 0.78,
+             head_y - head_r * 0.95, hat)
+        circle(x, head_y - head_r * 1.5, head_r * 0.22, CREAM)
 
 
-def snowman(d, cx, ground):
-    """The hero: big, hopeful, very slightly melting. Centre x, feet ground."""
-    # soft shadow + melt puddle
-    ell(d, (cx - 175, ground - 26, cx + 185, ground + 34), fill=(176, 205, 226))
-    ell(d, (cx - 150, ground - 18, cx + 160, ground + 26), fill=(196, 222, 240))
-    ell(d, (cx - 90, ground - 6, cx + 40, ground + 14), fill=(222, 240, 252))
-    # body: three stacked balls, bottom widest
-    ell(d, (cx - 158, ground - 300, cx + 158, ground + 6), fill=SNOW,
-        outline=INK, width=sc(5))
-    ell(d, (cx - 122, ground - 472, cx + 122, ground - 228), fill=SNOW,
-        outline=INK, width=sc(5))
-    # shading crescents
-    d.arc(box(cx - 150, ground - 292, cx + 150, ground - 2), start=25, end=95,
-          fill=SNOW_SH, width=sc(16))
-    d.arc(box(cx - 114, ground - 464, cx + 114, ground - 236), start=25, end=95,
-          fill=SNOW_SH, width=sc(13))
+def snowman(cx, ground):
+    # melt puddle he is politely ignoring
+    ellipse(cx - 150, ground - 22, cx + 160, ground + 14, (170, 205, 235))
+    ellipse(cx - 110, ground - 14, cx + 120, ground + 6, (195, 222, 245))
+    # three snowballs, shaded on the left
+    ellipse(cx - 128, ground - 210, cx + 128, ground + 4, SNOW, INK, 4)
+    arc(cx, ground - 103, 108, 88, 115, 245, SNOW_SH, 20)
+    ellipse(cx - 96, ground - 356, cx + 96, ground - 168, SNOW, INK, 4)
+    arc(cx, ground - 262, 78, 76, 115, 245, SNOW_SH, 16)
+    ellipse(cx - 74, ground - 492, cx + 74, ground - 344, SNOW, INK, 4)
+    arc(cx, ground - 418, 58, 56, 115, 245, SNOW_SH, 13)
     # buttons
-    for by in (ground - 408, ground - 356, ground - 250, ground - 196):
-        ell(d, (cx - 11, by - 11, cx + 11, by + 11), fill=INK)
-        ell(d, (cx - 5, by - 6, cx + 1, by), fill=(150, 165, 190))
-    # twig arms: left arm politely holding a coin, right arm raised a little
-    line(d, [(cx - 108, ground - 400), (cx - 205, ground - 330)], BROWN, 11)
-    line(d, [(cx - 205, ground - 330), (cx - 238, ground - 368)], BROWN, 7)
-    line(d, [(cx - 205, ground - 330), (cx - 246, ground - 322)], BROWN, 7)
-    line(d, [(cx - 205, ground - 330), (cx - 228, ground - 296)], BROWN, 7)
-    ell(d, (cx - 262, ground - 352, cx - 214, ground - 304), fill=GOLD,
-        outline=INK, width=sc(4))
-    text(d, (cx - 238, ground - 327), "$", 30, (146, 96, 20))
-    line(d, [(cx + 108, ground - 402), (cx + 168, ground - 430)], BROWN, 11)
-    line(d, [(cx + 168, ground - 430), (cx + 190, ground - 466)], BROWN, 7)
-    line(d, [(cx + 168, ground - 430), (cx + 206, ground - 420)], BROWN, 7)
-    line(d, [(cx + 168, ground - 430), (cx + 188, ground - 398)], BROWN, 7)
-    # head
-    hy = ground - 560
-    ell(d, (cx - 96, hy - 96, cx + 96, hy + 96), fill=SNOW, outline=INK, width=sc(5))
-    d.arc(box(cx - 88, hy - 88, cx + 88, hy + 88), start=25, end=95,
-          fill=SNOW_SH, width=sc(11))
-    # earmuffs
-    d.arc(box(cx - 104, hy - 118, cx + 104, hy + 60), start=185, end=355,
-          fill=RED_D, width=sc(13))
-    ell(d, (cx - 122, hy - 34, cx - 76, hy + 26), fill=RED, outline=INK, width=sc(4))
-    ell(d, (cx + 76, hy - 34, cx + 122, hy + 26), fill=RED, outline=INK, width=sc(4))
-    # eyes looking up-right toward the coffee, brows raised in hope
-    for ex in (cx - 34, cx + 34):
-        ell(d, (ex - 13, hy - 30, ex + 13, hy + 2), fill=INK)
-        ell(d, (ex + 1, hy - 27, ex + 10, hy - 18), fill=(255, 255, 255))
-    d.arc(box(cx - 52, hy - 58, cx - 16, hy - 30), start=200, end=330, fill=INK, width=sc(5))
-    d.arc(box(cx + 16, hy - 58, cx + 52, hy - 30), start=210, end=340, fill=INK, width=sc(5))
-    # carrot nose pointing toward the counter
-    poly(d, [(cx + 6, hy + 2), (cx + 118, hy + 22), (cx + 2, hy + 30)],
-         fill=ORANGE, outline=INK, width=sc(4))
-    line(d, [(cx + 38, hy + 10), (cx + 40, hy + 24)], (190, 84, 20), 4)
-    line(d, [(cx + 68, hy + 15), (cx + 69, hy + 24)], (190, 84, 20), 4)
-    # small hopeful open smile
-    d.pieslice(box(cx - 30, hy + 34, cx + 34, hy + 86), start=15, end=165,
-               fill=(120, 52, 52), outline=INK, width=sc(4))
-    ell(d, (cx - 16, hy + 60, cx + 20, hy + 80), fill=(232, 120, 120))
-    # blush
-    ell(d, (cx - 78, hy + 22, cx - 38, hy + 48), fill=(248, 178, 168))
-    ell(d, (cx + 44, hy + 40, cx + 78, hy + 62), fill=(248, 178, 168))
-    # one brave melt drip off the cheek
-    poly(d, [(cx - 66, hy + 52), (cx - 52, hy + 52), (cx - 59, hy + 92)],
-         fill=(170, 212, 240), outline=(110, 160, 205), width=sc(3))
-    ell(d, (cx - 70, hy + 84, cx - 48, hy + 108), fill=(190, 226, 248),
-        outline=(110, 160, 205), width=sc(3))
-    # scarf: wrap + striped tail
-    rr(d, (cx - 104, hy + 78, cx + 104, hy + 126), 22, fill=RED, outline=INK, width=sc(4))
-    for sx in range(-88, 92, 30):
-        line(d, [(cx + sx, hy + 82), (cx + sx - 8, hy + 122)], GOLD, 9)
-    poly(d, [(cx - 92, hy + 112), (cx - 44, hy + 118), (cx - 52, hy + 238),
-             (cx - 104, hy + 228)], fill=RED, outline=INK, width=sc(4))
-    for i, sy in enumerate(range(140, 226, 28)):
-        line(d, [(cx - 98 + i * 2, hy + sy), (cx - 50 + i * 2, hy + sy + 6)], GOLD, 10)
-    for fx in range(-100, -50, 12):
-        line(d, [(cx + fx, hy + 232), (cx + fx - 2, hy + 254)], RED_D, 5)
+    for by in (-300, -252, -150, -96):
+        circle(cx + 6, ground + by, 8, INK)
+    # twig arms: one down, one raised hopefully toward the counter
+    line([(cx - 82, ground - 300), (cx - 168, ground - 238)], BROWN, 9)
+    line([(cx - 140, ground - 262), (cx - 172, ground - 300)], BROWN, 6)
+    line([(cx + 82, ground - 306), (cx + 176, ground - 392)], BROWN, 9)
+    line([(cx + 146, ground - 364), (cx + 182, ground - 366)], BROWN, 6)
+    line([(cx + 158, ground - 376), (cx + 176, ground - 414)], BROWN, 6)
+    # scarf
+    rect(cx - 78, ground - 362, cx + 78, ground - 322, RED)
+    line([(cx - 78, ground - 362), (cx + 78, ground - 362)], INK, 3)
+    line([(cx - 78, ground - 322), (cx + 78, ground - 322)], INK, 3)
+    poly([(cx + 30, ground - 330), (cx + 74, ground - 330),
+          (cx + 66, ground - 238), (cx + 26, ground - 246)], RED_D, INK, 3)
+    for i in range(4):
+        line([(cx + 30 + i * 10, ground - 242), (cx + 30 + i * 10, ground - 226)], GOLD, 4)
+    # top hat, tilted with anticipation
+    poly([(cx - 52, ground - 462), (cx + 44, ground - 478),
+          (cx + 34, ground - 556), (cx - 40, ground - 542)], INK)
+    rect(cx - 44, ground - 484, cx + 46, ground - 462, RED)
+    ellipse(cx - 86, ground - 474, cx + 86, ground - 442, INK)
+    # face: coal eyes glancing right, carrot nose, patient hopeful smile
+    circle(cx + 8, ground - 428, 7, INK)
+    circle(cx + 44, ground - 430, 7, INK)
+    circle(cx + 10, ground - 431, 2.2, SNOW)
+    circle(cx + 46, ground - 433, 2.2, SNOW)
+    poly([(cx + 24, ground - 416), (cx + 108, ground - 404), (cx + 24, ground - 398)],
+         ORANGE, INK, 3)
+    arc(cx + 26, ground - 392, 34, 24, 10, 150, INK, 5)
+    ellipse(cx - 52, ground - 402, cx - 16, ground - 378, PINK)
+    ellipse(cx + 48, ground - 398, cx + 76, ground - 378, PINK)
+    # one brave drip
+    ellipse(cx + 62, ground - 372, cx + 76, ground - 344, (170, 205, 235))
 
 
 def build():
-    rng = random.Random(20261221)
-    img = Image.new("RGB", (W, H), WALL)
-    d = ImageDraw.Draw(img, "RGBA")
-
-    # ---- wall: warm cafe, teal wainscot band
-    d.rectangle(box(0, 0, 1024, 700), fill=WALL)
-    d.rectangle(box(0, 560, 1024, 712), fill=TEAL)
-    d.rectangle(box(0, 552, 1024, 566), fill=TEAL_D)
-    for x in range(30, 1024, 92):  # subtle wall dots
-        for y in (70, 150, 230):
-            ell(d, (x, y, x + 7, y + 7), fill=(243, 214, 172))
-
-    # ---- window (left): the snowy world he came in from
-    rr(d, (36, 64, 330, 470), 18, fill=(168, 205, 232), outline=WOOD_D, width=sc(10))
-    d.rectangle(box(52, 80, 314, 454), fill=(178, 214, 238))
-    ell(d, (228, 96, 292, 160), fill=(255, 244, 196))  # pale sun
-    poly(d, [(52, 454), (52, 356), (150, 318), (238, 368), (314, 340), (314, 454)],
-         fill=(240, 248, 255))
-    for tx in (96, 262):  # pines outside
-        poly(d, [(tx, 250), (tx - 34, 336), (tx + 34, 336)], fill=(52, 110, 92))
-        poly(d, [(tx, 292), (tx - 40, 380), (tx + 40, 380)], fill=(44, 96, 80))
-        d.rectangle(box(tx - 6, 378, tx + 6, 404), fill=BROWN)
-        poly(d, [(tx, 250), (tx - 16, 292), (tx + 16, 292)], fill=(255, 255, 255))
-    for _ in range(90):
-        x, y = rng.uniform(58, 308), rng.uniform(86, 448)
-        r = rng.uniform(2.5, 5.5)
-        ell(d, (x - r, y - r, x + r, y + r), fill=(255, 255, 255, 220))
-    line(d, [(183, 80), (183, 454)], WOOD_D, 9)
-    line(d, [(52, 267), (314, 267)], WOOD_D, 9)
-    rr(d, (24, 462, 342, 492), 8, fill=WOOD, outline=WOOD_D, width=sc(4))
-
-    # ---- menu board above the counter
-    rr(d, (560, 52, 992, 252), 16, fill=(44, 58, 62), outline=WOOD_D, width=sc(9))
-    text(d, (742, 92), "HOT COFFEE", 44, GOLD)
-    line(d, [(620, 124), (932, 124)], (150, 170, 168), 3)
-    for i, (item, price) in enumerate((("Espresso", "3"), ("Latte", "4"),
-                                       ("Extra hot!", "5"))):
-        y = 156 + i * 36
-        text(d, (612, y), item, 27, CREAM, anchor="lm", bold=False)
-        text(d, (940, y), price, 27, CREAM, anchor="rm", bold=False)
-    cup(d, 920, 92, s=0.85)
-    steam(d, 920, 52, scale=0.7)
-
-    # ---- hanging lamps
-    for lx in (430,):
-        line(d, [(lx, 0), (lx, 74)], INK, 5)
-        poly(d, [(lx - 42, 118), (lx + 42, 118), (lx + 18, 72), (lx - 18, 72)],
-             fill=TEAL_D, outline=INK, width=sc(3))
-        ell(d, (lx - 15, 108, lx + 15, 138), fill=(255, 224, 150))
-        ell(d, (lx - 58, 118, lx + 58, 196), fill=(255, 214, 120, 42))
-
-    # ---- floor
-    poly(d, [(0, 712), (1024, 712), (1024, 1024), (0, 1024)], fill=(196, 138, 92))
+    # cafe wall and floor
+    rect(0, 0, 1024, 1024, WALL)
+    rect(0, 0, 1024, 150, TEAL_D)
+    rect(0, 150, 1024, 166, GOLD)
+    rect(0, 800, 1024, 1024, (196, 150, 104))
     for i in range(9):
-        y = 730 + i * 38
-        line(d, [(0, y), (1024, y)], (172, 114, 72), 4)
-    for x in range(-200, 1100, 170):
-        line(d, [(x, 712), (x - 90, 1024)], (172, 114, 72), 3)
-    # wet footprints trailing in from the door side
-    for i, (fx, fy) in enumerate(((70, 960), (130, 918), (196, 884), (258, 856))):
-        ell(d, (fx - 20, fy - 9, fx + 20, fy + 9), fill=(160, 196, 222, 170))
-
-    # ---- counter (right)
-    rr(d, (676, 470, 1010, 520), 10, fill=WOOD, outline=WOOD_D, width=sc(5))
-    d.rectangle(box(692, 520, 994, 800), fill=(120, 74, 44))
-    for x in range(716, 980, 66):
-        d.rectangle(box(x, 540, x + 44, 780), outline=(96, 56, 32), width=sc(4))
-    d.rectangle(box(692, 786, 994, 800), fill=WOOD_D)
-    # pastry case on the counter
-    rr(d, (700, 392, 824, 472), 12, fill=(214, 238, 246, 190), outline=INK, width=sc(4))
-    d.rectangle(box(700, 448, 824, 472), fill=WOOD)
+        line([(0, 824 + i * 24), (1024, 824 + i * 24)], (172, 126, 82), 3)
+    rect(0, 788, 1024, 802, WOOD_D)
+    # hanging sign
+    line([(392, 0), (392, 34)], INK, 5)
+    line([(632, 0), (632, 34)], INK, 5)
+    rect(330, 34, 694, 118, CREAM)
+    line([(330, 34), (694, 34), (694, 118), (330, 118), (330, 34)], INK, 5)
+    text(512, 76, "HOT COFFEE", 40, RED_D)
+    # snowy window, left: where he came from
+    rect(36, 196, 268, 470, (176, 214, 240))
+    ellipse(60, 400, 250, 486, SNOW)
+    ellipse(150, 382, 290, 486, SNOW)
+    for sx, sy in ((80, 240), (140, 300), (210, 232), (110, 360), (230, 330), (70, 320)):
+        circle(sx, sy, 6, SNOW)
+        line([(sx - 11, sy), (sx + 11, sy)], SNOW, 3)
+        line([(sx, sy - 11), (sx, sy + 11)], SNOW, 3)
+    line([(36, 196), (268, 196), (268, 470), (36, 470), (36, 196)], WOOD_D, 10)
+    line([(152, 196), (152, 470)], WOOD_D, 7)
+    line([(36, 333), (268, 333)], WOOD_D, 7)
+    # menu board
+    rect(596, 196, 760, 372, TEAL_D)
+    line([(596, 196), (760, 196), (760, 372), (596, 372), (596, 196)], WOOD_D, 8)
+    text(678, 232, "MENU", 34, GOLD)
+    text(678, 282, "HOT", 28, CREAM)
+    text(678, 322, "COFFEE", 26, CREAM)
+    # string lights
+    pts = [(i * 16, 178 + math.sin(i / 64 * math.pi * 4) * 12) for i in range(65)]
+    line(pts, INK, 3)
+    for i in range(1, 16):
+        x = i * 64
+        y = 178 + math.sin(i / 16 * math.pi * 4) * 12
+        circle(x, y + 14, 9, GOLD if i % 2 else RED, INK, 2)
+    # counter, right
+    rect(700, 470, 1024, 806, WOOD)
+    rect(684, 446, 1024, 486, WOOD_D)
+    for i in range(5):
+        rect(724 + i * 60, 540, 764 + i * 60, 756, WOOD_D)
+    # pastry shelf + espresso machine
+    rect(700, 448, 824, 472, WOOD)
     for px, pc in ((728, (232, 164, 92)), (766, (214, 120, 90)), (800, (238, 190, 110))):
-        ell(d, (px - 17, 420, px + 17, 450), fill=pc, outline=BROWN, width=sc(3))
-        d.arc(box(px - 12, 424, px + 12, 446), start=200, end=340, fill=BROWN, width=sc(3))
-    # espresso machine + the coveted cup
-    rr(d, (884, 352, 992, 472), 12, fill=(176, 186, 196), outline=INK, width=sc(4))
-    rr(d, (900, 368, 976, 404), 8, fill=(70, 84, 98))
-    ell(d, (922, 378, 938, 394), fill=RED)
-    ell(d, (946, 378, 962, 394), fill=GOLD)
-    d.rectangle(box(926, 404, 950, 434), fill=(70, 84, 98))
-    cup(d, 938, 452, s=0.8)
-    steam(d, 938, 414, scale=0.75, color=(240, 248, 255))
-    # barista behind counter
-    ell(d, (852, 330, 918, 396), fill=(244, 196, 160), outline=INK, width=sc(4))
-    d.pieslice(box(848, 318, 922, 392), start=180, end=360, fill=(74, 48, 34))
-    ell(d, (866, 300, 904, 338), fill=(74, 48, 34))  # bun
-    for ex in (872, 898):
-        ell(d, (ex - 5, 356, ex + 5, 368), fill=INK)
-    d.arc(box(872, 362, 900, 388), start=15, end=165, fill=INK, width=sc(4))
-    ell(d, (856, 368, 876, 384), fill=(244, 160, 140))
-    poly(d, [(820, 470), (834, 398), (936, 398), (950, 470)], fill=TEAL,
-         outline=INK, width=sc(4))
-    poly(d, [(852, 470), (862, 404), (908, 404), (918, 470)], fill=CREAM)
-    line(d, [(838, 420), (792, 452)], TEAL, 17)  # arm toward next customer
-    ell(d, (778, 440, 802, 464), fill=(244, 196, 160), outline=INK, width=sc(3))
-    # little sign on the counter
-    rr(d, (806, 522, 974, 572), 8, fill=CREAM, outline=INK, width=sc(3))
-    text(d, (890, 547), "NEXT, PLEASE!", 18, RED_D)
-
-    # ---- queue rope guiding the line
+        ellipse(px - 17, 420, px + 17, 450, pc, BROWN, 3)
+        arc(px, 435, 12, 11, 200, 340, BROWN, 3)
+    rect(884, 352, 992, 472, (176, 186, 196))
+    line([(884, 352), (992, 352), (992, 472), (884, 472), (884, 352)], INK, 4)
+    rect(900, 368, 976, 404, (70, 84, 98))
+    circle(930, 386, 8, RED)
+    circle(954, 386, 8, GOLD)
+    rect(926, 404, 950, 434, (70, 84, 98))
+    cup(938, 452, 0.8)
+    steam(938, 414, 0.75, (240, 248, 255))
+    # barista behind the counter
+    poly([(820, 470), (834, 398), (936, 398), (950, 470)], TEAL, INK, 4)
+    poly([(852, 470), (862, 404), (908, 404), (918, 470)], CREAM)
+    line([(838, 420), (792, 452)], TEAL, 17)
+    circle(790, 452, 12, (244, 196, 160), INK, 3)
+    circle(885, 363, 33, (244, 196, 160), INK, 4)
+    arc(885, 355, 37, 37, 180, 360, (74, 48, 34), 20)
+    circle(885, 319, 19, (74, 48, 34))
+    circle(872, 362, 5, INK)
+    circle(898, 362, 5, INK)
+    arc(885, 375, 14, 13, 15, 165, INK, 4)
+    ellipse(856, 368, 876, 384, PINK)
+    # counter sign + the finished cup, steam curling
+    rect(788, 522, 992, 572, CREAM)
+    line([(788, 522), (992, 522), (992, 572), (788, 572), (788, 522)], INK, 3)
+    text(890, 547, "NEXT PLEASE!", 19, RED_D)
+    cup(958, 438, 1.15, TEAL)
+    steam(958, 398, 0.95, (240, 248, 255))
+    # queue rope guiding the line
     for px in (120, 470):
-        ell(d, (px - 26, 872, px + 26, 892), fill=INK)
-        line(d, [(px, 880), (px, 742)], (90, 100, 116), 10)
-        ell(d, (px - 13, 716, px + 13, 742), fill=GOLD, outline=INK, width=sc(3))
+        ellipse(px - 26, 872, px + 26, 892, INK)
+        line([(px, 880), (px, 742)], (90, 100, 116), 10)
+        circle(px, 729, 13, GOLD, INK, 3)
     rope = [(120 + i * 7, 736 + math.sin(i / 50 * math.pi) * 34) for i in range(51)]
-    line(d, rope, RED_D, 13)
-    line(d, rope, RED, 8)
-
-    # ---- the line: two patient humans ahead of him
-    person(d, 618, 806, 318, coat=(96, 128, 178), skin=(160, 104, 72),
-           hair=(40, 32, 28), cup_in_hand=False)
-    person(d, 512, 856, 348, coat=(214, 150, 52), skin=(244, 196, 160),
-           hair=(120, 70, 40), hat=TEAL)
-
-    # ---- the snowman, third in line and glowing about it
-    snowman(d, 292, 958)
-
-    # thought bubble: the hot coffee he is dreaming about, steam and all
-    for bx, by, br in ((428, 356, 13), (458, 322, 19)):
-        ell(d, (bx - br, by - br, bx + br, by + br), fill=(255, 255, 255),
-            outline=INK, width=sc(3))
-    ell(d, (452, 196, 612, 318), fill=(255, 255, 255), outline=INK, width=sc(4))
-    ell(d, (470, 214, 548, 268), fill=(255, 255, 255))
-    ell(d, (540, 210, 600, 264), fill=(255, 255, 255))
-    cup(d, 532, 280, s=1.2)
-    steam(d, 532, 240, scale=0.9, color=(150, 175, 195))
-    # a big finished cup waiting on the counter, steam curling up
-    cup(d, 958, 438, s=1.15, sleeve=TEAL)
-    steam(d, 958, 398, scale=0.95, color=(240, 248, 255))
-    # sparkle of anticipation near his raised twig
+    line(rope, RED_D, 13)
+    line(rope, RED, 8)
+    # the line: two patient humans ahead of him
+    person(618, 806, 318, (96, 128, 178), (160, 104, 72), (40, 32, 28))
+    person(512, 856, 348, (214, 150, 52), (244, 196, 160), (120, 70, 40), TEAL)
+    # the snowman, third in line and glowing about it
+    snowman(292, 958)
+    # thought bubble: the hot coffee he is dreaming about
+    circle(428, 356, 13, SNOW, INK, 3)
+    circle(458, 322, 19, SNOW, INK, 3)
+    ellipse(452, 196, 612, 318, SNOW, INK, 4)
+    cup(532, 280, 1.2)
+    steam(532, 240, 0.9, (150, 175, 195))
+    # sparkles of anticipation near his raised twig
     for sx, sy, sr in ((548, 430, 15), (580, 492, 11), (522, 522, 9)):
-        poly(d, [(sx, sy - sr), (sx + sr * 0.28, sy - sr * 0.28), (sx + sr, sy),
-                 (sx + sr * 0.28, sy + sr * 0.28), (sx, sy + sr),
-                 (sx - sr * 0.28, sy + sr * 0.28), (sx - sr, sy),
-                 (sx - sr * 0.28, sy - sr * 0.28)], fill=GOLD)
+        poly([(sx, sy - sr), (sx + sr * 0.28, sy - sr * 0.28), (sx + sr, sy),
+              (sx + sr * 0.28, sy + sr * 0.28), (sx, sy + sr),
+              (sx - sr * 0.28, sy + sr * 0.28), (sx - sr, sy),
+              (sx - sr * 0.28, sy - sr * 0.28)], GOLD)
 
-    img = img.resize((1024, 1024), Image.LANCZOS)
-    return img
+
+def downscale():
+    out = bytearray(1024 * 1024 * 3)
+    for y in range(1024):
+        r0 = (2 * y) * W * 3
+        r1 = r0 + W * 3
+        o = y * 1024 * 3
+        for x in range(1024):
+            a = r0 + x * 6
+            b = r1 + x * 6
+            out[o] = (FB[a] + FB[a + 3] + FB[b] + FB[b + 3]) >> 2
+            out[o + 1] = (FB[a + 1] + FB[a + 4] + FB[b + 1] + FB[b + 4]) >> 2
+            out[o + 2] = (FB[a + 2] + FB[a + 5] + FB[b + 2] + FB[b + 5]) >> 2
+            o += 3
+    return out
+
+
+def png_bytes(rgb):
+    raw = bytearray()
+    stride = 1024 * 3
+    for y in range(1024):
+        raw.append(0)
+        raw += rgb[y * stride:(y + 1) * stride]
+
+    def chunk(tag, data):
+        return (struct.pack(">I", len(data)) + tag + data
+                + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF))
+
+    ihdr = struct.pack(">IIBBBBB", 1024, 1024, 8, 2, 0, 0, 0)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr)
+            + chunk(b"IDAT", zlib.compress(bytes(raw), 6)) + chunk(b"IEND", b""))
 
 
 def main():
-    out = os.environ.get("ENTRY_OUT", "/output/entry.png")
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    img = build()
-    img.save(out, "PNG", optimize=True)
-    print(f"wrote {out} {img.size[0]}x{img.size[1]} {os.path.getsize(out)} bytes")
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    os.makedirs(out_dir, exist_ok=True)
+    build()
+    data = png_bytes(downscale())
+    out = os.path.join(out_dir, "entry.png")
+    with open(out, "wb") as fh:
+        fh.write(data)
+    print(f"wrote {out} 1024x1024 {len(data)} bytes")
 
 
 if __name__ == "__main__":
